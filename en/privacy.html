@@ -53,9 +53,10 @@
             <li>Your AI personality and summary style settings</li>
             <li>Your app language and AI output language settings</li>
             <li>Your custom prompt (free-text instructions for how summaries are written)</li>
+            <li>Posts and replies you write in stock discussions, the reason you select when reporting a post, and the authors you block</li>
         </ul>
         <p><strong>2.2 Information collected automatically</strong></p>
-        <p>The app does not collect information that directly identifies you, such as your name, email address or phone number. It does collect the following automatically:</p>
+        <p>The app does not automatically collect your name, email address or phone number. Other users can read what you write in a stock discussion. Please keep personal information about yourself and others out of your posts. The app automatically collects the following information:</p>
         <ul>
             <li>An anonymous user ID (an identifier issued automatically by Firebase Authentication's anonymous sign-in; it does not identify you personally)</li>
             <li>A device token for push notifications (FCM token)</li>
@@ -69,6 +70,7 @@
             <li>Storing your watchlist and settings</li>
             <li>Delivering push notifications</li>
             <li>Improving the app</li>
+            <li>Displaying discussion posts and replies, reviewing reports, applying blocks and preventing repeated submissions or abuse</li>
         </ul>
 
         <h2>4. Third-Party Services</h2>
@@ -77,7 +79,7 @@
             <li><strong>Yahoo Finance</strong> (share prices, price history, dividends, index levels and extended-hours quotes for all supported markets; symbol search): <a href="https://legal.yahoo.com/us/en/yahoo/privacy/index.html" target="_blank">Yahoo Privacy Policy</a></li>
             <li><strong>Google News</strong> (news articles): <a href="https://policies.google.com/privacy" target="_blank">Google Privacy Policy</a></li>
             <li><strong>OpenAI</strong> (AI generation in app version 2.7 and earlier): <a href="https://openai.com/policies/privacy-policy" target="_blank">OpenAI Privacy Policy</a></li>
-            <li><strong>Amazon Web Services (AWS)</strong> (authenticated API, AI summaries and stock analysis in version 2.8 and later): <a href="https://aws.amazon.com/privacy/" target="_blank">AWS Privacy Notice</a></li>
+            <li><strong>Amazon Web Services (AWS)</strong> (authenticated API, AI summaries and stock analysis from version 2.8, and discussion storage and moderation from version 2.12): <a href="https://aws.amazon.com/privacy/" target="_blank">AWS Privacy Notice</a></li>
             <li><strong>Firebase (Google)</strong> (anonymous sign-in, storing your watchlist and settings, delivering push notifications, and reading content we prepare): <a href="https://policies.google.com/privacy" target="_blank">Google Privacy Policy</a></li>
         </ul>
         <p>In version 2.8 and later, when the app generates an AI summary, stock analysis or investment-hypothesis question, it sends the information needed for that request to our AWS API. This can include the selected ticker, prices and metrics, news headlines and summaries, filing information, AI settings and hypothesis text you entered. A Firebase anonymous ID token is also sent to authenticate the request. Generation runs on Amazon Bedrock in AWS. In version 2.7 and earlier, AI generation sends relevant prices, news headlines and summaries, or hypothesis text you entered, to the OpenAI API. The app does not automatically send your name or email address to the AI service, but information you include in your own text is sent. Price sources receive the ticker you are viewing; news sources receive the ticker, company name and search language.</p>
@@ -101,11 +103,15 @@
             <li>Your notification preferences (which notifications you have chosen to receive)</li>
             <li>Your app language and AI output language (used to decide which language notifications are written in)</li>
         </ul>
-        <p>Nothing beyond the above is stored. It contains no name, email address or other information that directly identifies you.</p>
+        <p><strong>Stock discussions (from version 2.12)</strong></p>
+        <p>When you open a discussion, the app uses a Firebase anonymous sign-in token to connect to our AWS service. When you post, we store your text, the stock ticker, the time, the post ID, any post ID you replied to, and the version of the guidelines you accepted. We store this information in Amazon DynamoDB under a pseudonymous author ID derived from your user ID. Other users can read your posts and replies, see when you wrote them and recognize your member number across different stocks.</p>
+        <p>We automatically screen posts, and moderators can review reported content. To manage the board, we keep records such as post and user identifiers, report reasons, block relationships and posting restrictions. We handle your report reasons and block settings privately.</p>
 
         <h2>6. Deleting Your Data</h2>
         <p>Deleting the app removes the data stored on your device.</p>
         <p>The information held in Firebase (your anonymous user ID, ticker symbols, FCM token, notification preferences and language settings) remains on the server after the app is deleted. If you would like it removed, please contact us using the details in section 9. We will delete it within a reasonable period of your request.</p>
+
+        <p><strong>Deleting your discussion posts.</strong> Open a post’s menu to delete it. To remove your posts and replies across every stock, choose “Delete all my posts” in the discussion menu before deleting the app. Deletion removes the text from the board and the active post records. We set a 90-day expiry on a record of the post ID without its text so that a retried submission cannot restore the post. Copies may remain in backups during the backup retention period. Reporting, blocking and moderation records are stored separately. Contact us in section 9 if you need help with deletion.</p>
 
         <h2>7. Children's Privacy</h2>
         <p>The app is not directed at children under 13. We do not knowingly collect personal information from children under 13.</p>
@@ -118,7 +124,7 @@
         <p><strong>StockWatch Labs</strong><br>
         Email: sh.hirokawa@icloud.com</p>
 
-        <p class="updated">Last updated: October 3, 2026</p>
+        <p class="updated">Last updated: December 1, 2026</p>
         <div class="footer">&copy; 2026 StockWatch Labs. All rights reserved.</div>
     </div>
 </body>
