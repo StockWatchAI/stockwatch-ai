@@ -53,6 +53,7 @@
             <li>Your AI personality and summary style settings</li>
             <li>Your app language and AI output language settings</li>
             <li>Your custom prompt (free-text instructions for how summaries are written)</li>
+            <li>The ticker, session and direction you select in a closing price poll</li>
             <li>Posts and replies you write in stock discussions, the reason you select when reporting a post, and the authors you block</li>
         </ul>
         <p><strong>2.2 Information collected automatically</strong></p>
@@ -70,6 +71,7 @@
             <li>Storing your watchlist and settings</li>
             <li>Delivering push notifications</li>
             <li>Improving the app</li>
+            <li>Counting votes, preventing duplicate votes and showing your poll history and results</li>
             <li>Displaying discussion posts and replies, reviewing reports, applying blocks and preventing repeated submissions or abuse</li>
         </ul>
 
@@ -103,6 +105,9 @@
             <li>Your notification preferences (which notifications you have chosen to receive)</li>
             <li>Your app language and AI output language (used to decide which language notifications are written in)</li>
         </ul>
+        <p><strong>Closing price polls (from version 2.13)</strong></p>
+        <p>When you open a poll, the app sends the ticker to our AWS service using anonymous authentication. When you vote, we store your pick, ticker, comparison date and target session with a pseudonymous user ID in Amazon DynamoDB. Other users see only aggregate counts. Records expire about 90 days after the target session and are then removed asynchronously. Backups may retain data during their retention period. Your device calculates accuracy and streaks and schedules local reminders if you opt in. For deletion requests, contact us using Section 9.</p>
+
         <p><strong>Stock discussions (from version 2.12)</strong></p>
         <p>When you open a discussion, the app uses a Firebase anonymous sign-in token to connect to our AWS service. When you post, we store your text, the stock ticker, the time, the post ID, any post ID you replied to, and the version of the guidelines you accepted. We store this information in Amazon DynamoDB under a pseudonymous author ID derived from your user ID. Other users can read your posts and replies, see when you wrote them and recognize your member number across different stocks.</p>
         <p>We automatically screen posts, and moderators can review reported content. To manage the board, we keep records such as post and user identifiers, report reasons, block relationships and posting restrictions. We handle your report reasons and block settings privately.</p>
@@ -124,7 +129,7 @@
         <p><strong>StockWatch Labs</strong><br>
         Email: sh.hirokawa@icloud.com</p>
 
-        <p class="updated">Last updated: December 1, 2026</p>
+        <p class="updated">Last updated: December 10, 2026</p>
         <div class="footer">&copy; 2026 StockWatch Labs. All rights reserved.</div>
     </div>
 </body>
