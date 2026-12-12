@@ -15,9 +15,10 @@ from security import (
 import firebase_admin
 from firebase_admin import credentials, firestore, messaging
 from anthropic import Anthropic
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import i18n
+import news_sources
 
 FINNHUB_KEY = ""
 
@@ -39,7 +40,7 @@ def get_quote(symbol):
 
 
 def get_news(symbol):
-    today = datetime.utcnow().date()
+    today = datetime.now(UTC).date()
     r = requests.get(
         "https://finnhub.io/api/v1/company-news",
         params={
@@ -51,46 +52,61 @@ def get_news(symbol):
         timeout=10,
     )
     data = r.json()
-    items = data[:3] if isinstance(data, list) else []
-    # 通知をタップしたときに開く記事が要るので、見出しとURLを対で持つ
-    return [
-        {"headline": i.get("headline", ""), "url": i.get("url", "")}
-        for i in items
-    ]
+    if not isinstance(data, list):
+        return []
+    eligible = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        if not all(isinstance(item.get(k), str) and item[k].strip() for k in ("headline", "url")):
+            continue
+        related_symbols = item.get("related") or ""
+        if not isinstance(related_symbols, str):
+            continue
+        related = {s.strip().upper() for s in related_symbols.split(",") if s.strip()}
+        if related and symbol.upper() not in related:
+            continue
+        eligible.append(item)
+    if not eligible:
+        return []
+    preferred = [item for item in eligible if news_sources.is_allowed(item.get("source"))]
+    # The notification opens exactly one article. Give the writer only that source.
+    item = (preferred or eligible)[0]
+    excerpt = item.get("summary")
+    return [{"headline": item["headline"], "url": item["url"], "source": item.get("source") or "",
+             "excerpt": excerpt[:350] if isinstance(excerpt, str) else ""}]
 
 
-def summarize(symbol, quote, headlines, language_name):
-    """1銘柄ぶんの一文を、指定された言語で書かせる。
-
-    **日本語だけ従来の文面を残す。** この文面で調整してきたので、英語の
-    プロンプトに一本化すると既存の日本語の利用者の通知が変わってしまう。
-    日本語以外は英語の指示に「この言語で書け」を添える形にする
-    （言語を増やしてもプロンプトを書き足さずに済む）。アプリ側の
-    `AIPersonality.systemPrompt` と同じ考え方。
-    """
+def summarize(symbol, quote, article, language_name):
+    """通知のリンク先1件と株価から、指定された言語で一文を書く。"""
+    news_text = json.dumps({k: article.get(k, "") for k in ("headline", "source", "excerpt")}, ensure_ascii=False)
     if language_name == "Japanese":
-        news_text = "\n".join("- " + h for h in headlines) if headlines else "- 特になし"
         prompt = f"""あなたは株式市場の朝ブリーフィングを書くアナリストです。
 
 銘柄: {symbol}
 株価: ${quote['price']}（前日比 {quote['change_pct']:+.2f}%）
-直近ニュース見出し:
+リンク先の記事（見出し、配信元、抜粋）:
 {news_text}
 
 上記をもとに、日本語で60字以内の一文を書いてください。
-値動きの理由と今日の注目点を簡潔に。前置き・挨拶・記号は不要。本文のみ出力。"""
+対象企業について記事が確認した事実を主体と範囲が分かるように書く。
+顧客や自治体による試行・導入を提供企業の売上、利益、需要増減に読み替えない。
+具体的な受取企業と金額が明記されても、企業規模との比較や会社開示なしに重要度を断定しない。
+見出しと騰落率を組み合わせて値動きの理由を作らない。対象との関係が薄ければ価格の事実だけを書く。本文のみ。"""
     else:
-        news_text = "\n".join("- " + h for h in headlines) if headlines else "- none"
         prompt = f"""You are an analyst writing a one-line morning briefing.
 
 Ticker: {symbol}
 Price: ${quote['price']} ({quote['change_pct']:+.2f}% from the previous close)
-Recent headlines:
+Linked article (headline, publisher, excerpt):
 {news_text}
 
 Write a single sentence in {language_name}, no more than 100 characters.
-Give the reason for the move and what to watch today. No preamble, no greeting,
-no bullet marks. Output the sentence only."""
+Report one supported fact and identify the affected party and scope. Customer trials or
+adoption do not establish vendor demand, revenue or earnings. Do not infer company-wide
+significance without a comparable denominator or issuer disclosure. A quote alongside a
+headline does not establish why the shares moved. If the link to the issuer is weak,
+report only the price fact. Output the sentence only."""
 
     res = claude.messages.create(
         model="claude-sonnet-4-6",
@@ -135,15 +151,15 @@ def main():
         key = (symbol, language_name)
         if key in summaries:
             return summaries[key]
-        if not summary_budget.take():
+        entry = market[symbol]
+        if not entry["news"] or not summary_budget.take():
             summaries[key] = ""
             return ""
-        entry = market[symbol]
         try:
             text = summarize(
                 symbol,
                 entry["quote"],
-                [i["headline"] for i in entry["news"]],
+                entry["news"][0],
                 language_name,
             )
         except Exception as e:
@@ -177,6 +193,8 @@ def main():
         # 件名は銘柄コードと変化率だけなので、言語によらず同じ
         title = f"{lead} {lq['change_pct']:+.1f}%"
         body = summary_for(lead, language_name)
+        lead_news = market[lead].get("news") or []
+        article_url = lead_news[0]["url"] if body and lead_news else ""
         if not body:
             # 要約が作れなかったときは、事実だけの一文に落とす。
             # 本文が空の通知を送るより、値動きだけでも伝わるほうがよい
@@ -203,11 +221,6 @@ def main():
             failed += 1
             print(f"ブリーフィング保存に失敗: {safe_exception(e)}")
             continue
-
-        # タップしたときに開く記事。ニュースが取れない銘柄もあるので空を許す。
-        # 空文字を送っておけばアプリ側は「記事なし」として銘柄だけ開く
-        lead_news = market[lead].get("news") or []
-        article_url = lead_news[0]["url"] if lead_news else ""
 
         msg = messaging.Message(
             notification=messaging.Notification(title=title, body=body),

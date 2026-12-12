@@ -125,6 +125,7 @@ import os
 import re
 import sys
 import time
+import unicodedata
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -586,7 +587,7 @@ def parse_date(value):
         return None
 
 
-def parse_feed(xml, default_source=""):
+def parse_feed(xml, default_source="", *, google_news=False):
     """RSSでもAtomでも同じ形に畳む。**読めない項目は落として続ける**"""
     try:
         root = ET.fromstring(xml)
@@ -618,11 +619,21 @@ def parse_feed(xml, default_source=""):
         if source_node is not None and (source_node.text or "").strip():
             source = source_node.text.strip()
 
+        description = _text(node, "description") or _text(node, "summary")
+        # Google News supplies linked headlines, sometimes for multiple unrelated articles.
+        if google_news:
+            markup = html.unescape(description or "")
+            if re.search(r"<(?:ol|ul|li)\b", markup, re.I):
+                description = ""
+            elif re.search(r"<a\b", markup, re.I):
+                outside_links = re.sub(r"<(a|font)\b[^>]*>.*?</\1>", "", markup, flags=re.I | re.S)
+                if not any(c.isalnum() for c in to_text(outside_links)):
+                    description = ""
         items.append({
             "title": html.unescape(title).strip(),
             "url": link.strip(),
             "source": source,
-            "description": to_text(_text(node, "description") or _text(node, "summary")),
+            "description": to_text(description),
             "published_at": published,
         })
     return items
@@ -640,7 +651,7 @@ def collect_google_news():
         params = {"q": query, "hl": "en-US", "gl": "US", "ceid": "US:en"}
         try:
             res = fetch(GOOGLE_NEWS, params=params)
-            picked = parse_feed(res.content)
+            picked = parse_feed(res.content, google_news=True)
         except RuntimeError as e:
             print(f"  Googleニュース「{query}」: 取得に失敗したので飛ばす {safe_exception(e)}")
             continue
@@ -685,7 +696,7 @@ def collect_google_news_local():
             params = dict(locale["params"], q=query)
             try:
                 res = fetch(GOOGLE_NEWS, params=params)
-                picked = parse_feed(res.content)
+                picked = parse_feed(res.content, google_news=True)
             except RuntimeError as e:
                 print(f"  {locale['label']}「{query}」: 取得に失敗したので飛ばす {safe_exception(e)}")
                 continue
@@ -751,8 +762,6 @@ def collect_hacker_news(_since):
 # **ここで機械的に落とすのが最大の費用対策。** 150件前後を40件まで落としてから
 # 初めてLLMに渡す。
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-_NORMALIZE = re.compile(r"[^a-z0-9]+")
 
 # 見出しの型で落とすもの。**配信元では捕まえきれない**（まともな媒体も
 # 「買うべきか」記事を出す）。設計メモの「意見の再生産を入れない」に対応する
@@ -995,7 +1004,17 @@ def url_hash(url):
 
 def title_key(title):
     """見出しの正規化。**同じ発表が複数の配信元から来る**ので、URLだけでは重複が残る"""
-    return _NORMALIZE.sub("", title.lower())[:80]
+    return "".join(c for c in unicodedata.normalize("NFKC", title).casefold() if c.isalnum())
+
+
+def article_excerpt(item):
+    """A repeated headline or headline plus publisher credit is not a second source fact."""
+    description = item.get("description") or ""
+    key = title_key(description)
+    title = title_key(item["title"])
+    if not key or title.startswith(key) or key == title + title_key(item.get("source") or ""):
+        return ""
+    return description
 
 
 # **語の境界で照合する。** 素直に `k in text` で書くと `"ai"` が
@@ -1161,7 +1180,14 @@ securities behind a paywall requires an investment-advisory registration:
 
 SELECT_SYSTEM = f"""You curate a daily AI-and-semiconductor digest for a stock-watching app.
 
-The digest covers two kinds of item, and a good day has both:
+Judge the affected party and the scope of the evidence in every country. A rollout,
+trial, user count or productivity result for a customer describes that customer's
+operations. It does not establish paid adoption, supplier revenue, global demand or
+earnings materiality. If the source establishes a binding deal, its beneficiaries,
+terms, a disclosed guidance change or an applicable regulatory decision, report those
+facts even for a local event. Compare scale only on a supported, comparable basis.
+
+The digest covers two kinds of item:
 
 1. **What happened in the industry** — company announcements, official figures, capacity
    and manufacturing news, model releases, funding, regulation and export controls.
@@ -1195,7 +1221,19 @@ SUMMARY_SYSTEM = f"""You write short news summaries for an AI-and-semiconductor 
 a stock-watching app.
 
 Write for a reader who follows the industry but is not an engineer. Lead with what
-actually happened and the concrete numbers. No preamble, no "in a recent announcement".
+actually happened and the concrete numbers. Distinguish the actor, beneficiary, proposed
+or binding terms and the reporting source. Each numbered item is independent. Use only
+the supplied headline and excerpt for that item. A missing excerpt calls for a faithful
+headline-length fact. Never fill a second sentence with a conjecture.
+
+For customer_use, describe the adopter's workflow or self-reported results, attributed
+to the adopter or publisher. A number of participants, local budget or hours saved
+cannot stand in for payments to the vendor. Do not characterize a customer's use as a
+positive/negative, demand trend or validation for the vendor. For reported_event,
+describe only the consequences the source establishes and whose they are. Keep the
+geography, timeframe and commercial terms in scope. Amount alone cannot establish
+company-wide significance without a relevant scale comparison or explicit issuer
+disclosure. Apply this equally to all countries and to positive and adverse claims.
 
 **The source may be in Japanese, Korean or Traditional Chinese, not only English.**
 Write the Japanese and English summaries from whatever language the item is in. Do not
@@ -1214,6 +1252,8 @@ Rules:
   speaker of the target language, using the vocabulary that retail investors in that
   market actually use.
 - Keep roughly the same length as the source.
+- Preserve the actor, beneficiary, scope, source attribution and uncertainty. A
+  customer's trial must not become a vendor contract or a corporate demand signal.
 
 {NO_ADVICE}"""
 
@@ -1298,6 +1338,7 @@ _PICK_ITEM = {
                 "type": "object",
                 "properties": {
                     "index": {"type": "integer"},
+                    "scope": {"type": "string", "enum": ["reported_event", "customer_use"]},
                     "category": {"type": "string", "enum": CATEGORIES},
                     # AIフィードの絞り込み用。**選別と同じ1コールで取る**（R1）。
                     # 区分（`category`）とは別物で、こちらは粒度が細かく複数付く。
@@ -1313,7 +1354,7 @@ _PICK_ITEM = {
                         "items": {"type": "string", "enum": TOPIC_IDS},
                     },
                 },
-                "required": ["index", "category", "tags"],
+                "required": ["index", "scope", "category", "tags"],
                 "additionalProperties": False,
 }
 
@@ -1343,7 +1384,7 @@ def select(client, totals, candidates, limit=PICK_COUNT, local_limit=LOCAL_PICK_
     lines = []
     for i, item in enumerate(candidates):
         source = item.get("source") or item.get("origin", "")
-        description = item.get("description", "")
+        description = article_excerpt(item)
         # **現地語の記事はそう分かるように出す。** 言語が混ざっていることを
         # 伝えないと、モデルが「関係のない記事が混ざっている」と判断して落とす
         tag = f" [{item['lang']} local]" if is_local(item) else ""
@@ -1362,13 +1403,16 @@ Return **two separate lists**.
 
 `local_picks` — the items marked `[ja local]`, `[ko local]` and `[zh_Hant local]`.
 **Fill this list independently of `picks`.** Take up to {local_limit} for each language
-that appears, and work through the languages one at a time. These go to readers of that
-language who never see the English list, so "the English items are better" is not a
-reason to leave a language empty. What disqualifies a local item is re-reporting a story
-already in the English list, or being thin on its own terms. Return an empty list only if
-that is true of every local item today.
+that appears. These readers also see the English stories. Select an additional item only
+when it contributes a specific, substantiated development or a useful reported workflow.
+An empty local list is valid. Apply the same evidence standard to every source language.
 
-For each item in either list, return its index and one category:
+For each item return its index, scope and one category. Use scope `customer_use` for
+a third party using or testing a vendor's tool, including a municipality's pilot. Select
+it only if the excerpt reports concrete workflow details or measured customer outcomes.
+For these items tag the use case, not the supplier, its funding or the stock market.
+Use `reported_event` for other substantive events, including an actual disclosed supplier
+contract. A customer trial, procurement budget or publicity claim alone is insufficient.
 
   chip    = semiconductors, fabs, capacity, memory, packaging, hardware supply
   model   = AI models, research results, capability or benchmark news
@@ -1405,13 +1449,22 @@ Return fewer than {limit} if fewer are worth publishing. Do not pad the list."""
     # **モデルの数え方を信じない**（範囲外の番号を信じないのと同じ理由）。
     # 英語のリストに現地語が混ざって返ってきても、ここで正しい枠に振り分かる
     counts = {}
+    selected_indices = set()
     for pick in list(data.get("picks") or []) + list(data.get("local_picks") or []):
         index = pick.get("index")
         # **範囲外の番号を信じない。** 出てきた番号がずれていると別の記事を載せる
         if not isinstance(index, int) or not (0 <= index < len(candidates)):
             print(f"    選別が範囲外の番号を返した: {index}")
             continue
+        if index in selected_indices:
+            continue
         item = dict(candidates[index])
+        scope = pick.get("scope")
+        if scope not in {"reported_event", "customer_use"}:
+            continue
+        if scope == "customer_use" and not article_excerpt(item):
+            continue
+        item["scope"] = scope
         bucket = item["lang"] if is_local(item) else LANG_GLOBAL
         if counts.get(bucket, 0) >= (limit if bucket == LANG_GLOBAL else local_limit):
             continue
@@ -1424,7 +1477,13 @@ Return fewer than {limit} if fewer are worth publishing. Do not pad the list."""
             if tag in TOPIC_IDS and tag not in seen:
                 seen.add(tag)
                 tags.append(tag)
+        if scope == "customer_use":
+            item["category"] = "howto"
+            item["tickers"] = []
+            supplier_or_market = {"anthropic", "openai", "google_ai", "ai_market", "ai_funding"}
+            tags = [tag for tag in tags if tag not in supplier_or_market] or ["ai_enterprise"]
         item["tags"] = tags[:MAX_TAGS]
+        selected_indices.add(index)
         picked.append(item)
     return picked
 
@@ -1463,8 +1522,8 @@ def summarize(client, totals, picked):
     for i, item in enumerate(picked):
         source = item.get("source") or ""
         lines.append(
-            f"[{i}] {item['title']} — {source}\n"
-            f"    {item.get('description', '') or '(no description in the feed)'}"
+            f"[{i}] scope={item['scope']} | {item['title']} — {source}\n"
+            f"    {article_excerpt(item) or '(headline only)'}"
         )
 
     prompt = f"""Summarize each item below, in order.
@@ -1473,7 +1532,7 @@ def summarize(client, totals, picked):
 
 For each item return:
 - title_ja / title_en: a headline of at most 40 characters stating what happened.
-- summary_ja / summary_en: 2 sentences in plain language.
+- summary_ja / summary_en: one or two supported factual sentences in plain language.
 
 Write the Japanese natively — it must not read like a translation. Return exactly
 {len(picked)} items, in the same order."""
