@@ -10,6 +10,7 @@ class DigestQualityTests(unittest.TestCase):
     def setUp(self):
         self.digest = load_script("sector_digest")
         self.pilot = {
+            "published_at": self.digest.datetime.now(self.digest.UTC),
             "title": "12自治体がClaudeの業務利用を検証",
             "source": "アンドドット",
             "description": "参加した自治体は文案作成の手順を試し、利用例を報告した。",
@@ -21,6 +22,35 @@ class DigestQualityTests(unittest.TestCase):
     def select(self, articles, decisions):
         with mock.patch.object(self.digest, "_call", return_value=decisions):
             return self.digest.select(None, {}, articles)
+
+    def test_feed_uses_publication_time_and_preserves_the_digest_window(self):
+        d = self.digest
+        now = self.pilot["published_at"]
+        since = now - d.timedelta(hours=30)
+        def article(title, hours, source="Reuters"):
+            return dict(self.pilot, lang="en", title=title, url=title, source=source,
+                        description="", published_at=now - d.timedelta(hours=hours))
+        young = article("AI chip factory opens", 1, "Trade journal")
+        older = article("OpenAI releases model", 6)
+        archive = article("Nvidia expands production", 15)
+        invalid = [dict(self.pilot, published_at=None), article("TSMC profit grows", -1)]
+        items = invalid + [archive, older, young]
+        self.assertEqual(d.preprocess(items, since, now=now, feed_only=True), [young, older])
+        self.assertEqual(d.preprocess(items, since, now=now), [young, older, archive])
+        summary = dict(title_ja="記事", title_en="Title", summary_en="Summary", summary_ja="要約")
+        self.assertEqual(d.to_feed_docs(invalid, [summary, summary], {}, now), [])
+
+    def test_already_published_articles_do_not_consume_the_local_quota(self):
+        d = self.digest
+        now = self.pilot["published_at"]
+        new = dict(self.pilot, title="生成AI半導体の新工場が稼働", url="new")
+        old = dict(self.pilot, title="キオクシアがメモリ増産を発表", url="old")
+        with mock.patch.object(d, "LOCAL_RESERVED", 1), mock.patch.object(
+            d, "already_processed", side_effect=[{d.url_hash("old")}, set()]
+        ) as check:
+            result = d.preprocess([old, new], now - d.timedelta(hours=30), now=now, db=object())
+        self.assertEqual(result, [new])
+        self.assertEqual(check.call_count, 2)
 
     @staticmethod
     def decision(index, scope, category="product"):
@@ -36,6 +66,7 @@ class DigestQualityTests(unittest.TestCase):
         self.assertEqual(len(selected), 2)
         summaries = [dict(title_ja="記事", summary_ja="要約", title_en="Title", summary_en="Summary")] * 2
         records = self.digest.to_feed_docs(selected, summaries, {}, self.digest.datetime.now(self.digest.UTC))
+        self.assertEqual(len(records), 2)
         for _, record in records:
             self.assertEqual(record["tags"], ["ai_enterprise"])
             self.assertEqual(record["category"], "howto")

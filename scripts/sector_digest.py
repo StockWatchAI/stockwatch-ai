@@ -1058,25 +1058,29 @@ def tickers_for(item):
     return found[:4]
 
 
-def preprocess(items, since):
+def preprocess(items, since, *, db=None, feed_only=False, now=None):
     """LLMに渡す40件を作る。**ここではLLMを一切使わない**（最大の費用対策）。
 
-    順番は「点数 → 新しさ」。**新しさだけで切るとIRが全滅する**（実測で50件すべてが
-    Googleニュースに押し出された）ので、一次情報に枠を空けてある。
+    公開からの経過時間帯ごとに情報源を優先。IR・現地語の枠は維持する。
+    既出を除いてから件数を確定し、Firestoreの照合も最大2回分に限る。
     """
-    now = datetime.now(UTC)
+    now = now or datetime.now(UTC)
     seen_urls = set()
     seen_titles = set()
     kept = []
 
-    dropped = {"古い": 0, "重複": 0, "英語以外": 0, "キーワード外": 0,
+    dropped = {"古い": 0, "時刻不明・未来": 0, "重複": 0, "英語以外": 0, "キーワード外": 0,
                "見出しの型": 0, "除外した配信元": 0}
     for item in items:
         published = item.get("published_at")
-        # **日時が読めなかった記事は残す。** 落とすと、日時を持たないフィードが丸ごと消える
+        if published is None or published > now:
+            dropped["時刻不明・未来"] += 1
+            continue
         hours = LOOKBACK_BY_ORIGIN.get(item.get("origin"))
         limit = (now - timedelta(hours=hours)) if hours else since
-        if published is not None and published < limit:
+        if feed_only:
+            limit = max(limit, now - timedelta(hours=12))
+        if published < limit:
             dropped["古い"] += 1
             continue
         if item["url"] in seen_urls or title_key(item["title"]) in seen_titles:
@@ -1100,10 +1104,11 @@ def preprocess(items, since):
         item["score"] = score(item)
         kept.append(item)
 
-    kept.sort(
-        key=lambda i: (i["score"], i.get("published_at") or datetime.min.replace(tzinfo=UTC)),
-        reverse=True,
-    )
+    def rank(item):
+        age = (now - item["published_at"]).total_seconds()
+        return (int(age // 7200), -item["score"], age)
+
+    kept.sort(key=rank)
     kept, similar = dedupe_similar(kept)
     dropped["似た見出し"] = similar
 
@@ -1114,39 +1119,40 @@ def preprocess(items, since):
     # 今度は**IRが上位を占めて企業中心の面に戻る**（OpenAIとGoogleを足したら
     # 実測で18/40がIRになった）。どちらにも上限を置いて配分する。
     #
-    # **`in` で引かない。** 中身が辞書なので値の比較になり、遅いうえに
-    # たまたま同じ内容の行があると両方消える
-    picked = []
-    taken = set()
+    def shortlist(excluded):
+        picked = []
+        taken = set()
 
-    def take(rows, limit):
-        for row in rows:
-            if limit <= 0:
-                break
-            if id(row) in taken:
-                continue
-            picked.append(row)
-            taken.add(id(row))
-            limit -= 1
+        def take(rows, limit):
+            for row in rows:
+                if limit <= 0:
+                    break
+                if row["url"] in taken or (excluded and url_hash(row["url"]) in excluded):
+                    continue
+                picked.append(row)
+                taken.add(row["url"])
+                limit -= 1
 
-    take([i for i in kept if i.get("origin") == "ir"], IR_RESERVED)
-    take([i for i in kept if looks_practical(i)], HOWTO_RESERVED)
-    # **ロケールごとに別々に取る。** まとめて `LOCAL_RESERVED * 3` にすると、
-    # 点数順に並んでいるぶん記事数の多い言語が枠を独占する
-    for lang in LOCALES:
-        take([i for i in kept if i.get("lang") == lang], LOCAL_RESERVED)
-    # 残りは業界のニュースで埋める。**IRと使い方はもう上限まで入っている**ので、
-    # ここでは点数の高い順＝通信社・主要紙から入る
-    take([i for i in kept
-          if i.get("origin") != "ir" and not looks_practical(i) and not is_local(i)],
-         MAX_CANDIDATES - len(picked))
+        take((i for i in kept if i.get("origin") == "ir"), IR_RESERVED)
+        take((i for i in kept if looks_practical(i)), 2 if feed_only else HOWTO_RESERVED)
+        for lang in LOCALES:
+            take((i for i in kept if i.get("lang") == lang), LOCAL_RESERVED)
+        take((i for i in kept if i.get("origin") != "ir"
+              and not looks_practical(i) and not is_local(i)), MAX_CANDIDATES - len(picked))
+        return sorted(picked, key=rank)
 
-    selected = picked[:MAX_CANDIDATES]
-    # 選別のプロンプトでは新しい順に並んでいた方が読みやすい
-    selected.sort(
-        key=lambda i: (i["score"], i.get("published_at") or datetime.min.replace(tzinfo=UTC)),
-        reverse=True,
-    )
+    selected = shortlist(set())
+    if db is not None and selected:
+        checked = {i["url"] for i in selected}
+        stored = already_processed(db, sorted(checked))
+        if stored:
+            selected = shortlist(stored)
+            extra = [i["url"] for i in selected if i["url"] not in checked]
+            if extra:
+                stored.update(already_processed(db, extra))
+            selected = [i for i in selected if url_hash(i["url"]) not in stored]
+            print(f"  処理済み {len(stored)} 件 / 補充候補 {len(extra)} 件")
+
 
     print(f"  前処理: {len(items)} 件 → 候補 {len(kept)} 件 → 選別に渡す {len(selected)} 件")
     print(f"          落とした内訳: {dropped}")
@@ -1388,7 +1394,12 @@ def select(client, totals, candidates, limit=PICK_COUNT, local_limit=LOCAL_PICK_
         # **現地語の記事はそう分かるように出す。** 言語が混ざっていることを
         # 伝えないと、モデルが「関係のない記事が混ざっている」と判断して落とす
         tag = f" [{item['lang']} local]" if is_local(item) else ""
-        line = f"[{i}]{tag} {item['title']} — {source}"
+        published = item.get("published_at")
+        age = ""
+        if published:
+            minutes = max(0, int((datetime.now(UTC) - published).total_seconds() // 60))
+            age = f" [{minutes} min ago]"
+        line = f"[{i}]{tag}{age} {item['title']} — {source}"
         if description:
             line += f"\n    {description[:200]}"
         lines.append(line)
@@ -1397,6 +1408,8 @@ def select(client, totals, candidates, limit=PICK_COUNT, local_limit=LOCAL_PICK_
 
 {chr(10).join(lines)}
 
+Prefer new, source-backed business developments. Use publication age to break ties.
+Do not fill slots with recaps of older events or routine deployments.
 Return **two separate lists**.
 
 `picks` — at most {limit} of the English items, best first.
@@ -1756,10 +1769,10 @@ def to_feed_docs(picked, summaries, translations, now):
             titles[language] = rows[i]["title"]
             bodies[language] = rows[i]["summary"]
 
-        # **`publishedAt` を必ず入れる。** アプリは `publishedAt` の降順で引くので、
-        # 欠けているドキュメントは索引に載らず、**画面に一生出てこない。**
-        # 日時を読めなかった記事も収集の窓の中にはあるので、いまの時刻に倒す
-        published = item.get("published_at") or now
+        # 取得日時を公開日時に代用すると古い記事が速報に見えてしまう。
+        published = item.get("published_at")
+        if published is None or published > now:
+            continue
 
         doc = {
             "kind": "news",
@@ -1848,9 +1861,7 @@ def report_cost(totals):
 def main(db, client, feed_only=False):
     """`feed_only` のときは `ai_feed` にだけ書く（まとめには触らない）。
 
-    **窓（`LOOKBACK_HOURS`）は縮めない。** `processed_urls` が既出を落とすので、
-    2時間おきに回しても同じ記事を二度要約することは無い。逆に窓を縮めると、
-    cronが遅れた回（実測で4時間26分の遅延がある）に取りこぼす。
+    フィード単独配信は直近12時間に限定する。朝のまとめは長い収集窓を維持する。
     """
     totals = {}
     now = datetime.now(UTC)
@@ -1867,17 +1878,13 @@ def main(db, client, feed_only=False):
         purge_expired(db, PROCESSED_COLLECTION)
         purge_expired(db, AI_FEED_COLLECTION)
 
-    candidates = preprocess(collect(since), since)
-    if not candidates:
+    items = collect(since)
+    now = datetime.now(UTC)
+    fresh = preprocess(items, since, db=db, feed_only=feed_only, now=now)
+    if not fresh:
         print("候補が無いので中止")
         return
 
-    stored = already_processed(db, [c["url"] for c in candidates])
-    fresh = [c for c in candidates if url_hash(c["url"]) not in stored]
-    print(f"候補 {len(candidates)} 件 / 処理済み {len(stored)} 件 / 新規 {len(fresh)} 件")
-    if not fresh:
-        print("新しい記事が無いので中止")
-        return
 
     print("選別")
     picked = select(client, totals, fresh, limit=limit, local_limit=local_limit)
@@ -1934,6 +1941,11 @@ def main(db, client, feed_only=False):
     # **feed_only はまとめに触らない。** 詳しくは `FEED_PICK_COUNT` のコメント
     added = 0 if feed_only else write_digest(db, doc_id, rows)
     feed_added = write_ai_feed(db, feed_docs)
+    if feed_docs:
+        finished = datetime.now(UTC)
+        ages = sorted(int((finished - doc["publishedAt"]).total_seconds() // 60)
+                      for _, doc in feed_docs)
+        print(f"公開から配信処理まで（分） 最新={ages[0]} 最古={ages[-1]} 2時間以内={sum(a <= 120 for a in ages)}/{len(ages)}")
     # **書き込みのあとに印を付ける。** 先に付けると、書き込みが落ちた日の記事が
     # 「処理済み」として二度と拾われなくなる
     # **`rows` ではなく `feed_docs` を見る。** まとめには現地語が入らないので、
