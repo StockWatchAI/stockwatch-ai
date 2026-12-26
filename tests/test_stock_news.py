@@ -3,7 +3,7 @@ import sys
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from test_security import load_script
 
@@ -49,6 +49,63 @@ class MorningTest(unittest.TestCase):
         p = n.preferences(self.data)
         report = n.build_report(p, {s: [] for s in p[0]}, self.day)
         self.assertTrue(all(x["status"] == "empty" for x in report["items"]))
+
+    def test_fx_requires_explicit_consent_and_works_without_stocks(self):
+        only_fx = dict(self.data, watchlist=[], morningIncludeFX=True)
+        self.assertEqual(n.preferences(only_fx)[0], ["USD/JPY"])
+        for bad in [None, False, "true", 1]:
+            self.assertIsNone(n.preferences(dict(only_fx, morningIncludeFX=bad)))
+        self.assertFalse(n.eligible(dict(only_fx, morningNewsEnabled=False), self.day))
+        self.assertFalse(n.eligible(dict(only_fx, morningDeliveryDay=self.day), self.day))
+        self.assertNotIn(n.FX, n.preferences(self.data)[0])
+        mock_rows = [dict(self.news[0], headline=t) for t in
+                     ["ドル円の動き", "豪ドル円の動き", "ドル円の予想", "円相場を換算", "暗号資産", "日銀が会合"]]
+        with patch.object(n, "rss_stories", return_value=mock_rows):
+            self.assertEqual(n.fetch(n.FX, self.now), mock_rows[:1])
+
+    def test_holdings_and_fx_in_one_notification(self):
+        data = dict(self.data, morningIncludeFX=True)
+        prefs = n.preferences(data)
+        fx = dict(self.rows[0], url="https://example.org/fx", headline="円相場の動き", summary="円相場の要約")
+        pool = {"NVDA": self.rows, "TSLA": self.rows, n.FX: [fx]}
+        report = n.build_report(prefs, pool, self.day)
+        title, body = n.notification(data, report)
+        self.assertIn("3件", title)
+        self.assertIn("NVDA", body)
+        self.assertIn("USD/JPY  円相場の要約", body)
+        self.assertIn("円相場の動き", n.notification(dict(data, language="english"), report)[1])
+        doc, db, messaging = Mock(), Mock(), Mock()
+        doc.reference.get.return_value.to_dict.return_value = self.data
+        self.assertFalse(n.deliver(doc, prefs, report, db, messaging, 123))
+        doc.reference.get.return_value.to_dict.return_value = data
+        self.assertTrue(n.deliver(doc, prefs, report, db, messaging, 123))
+        messaging.send.assert_called_once()
+        self.assertEqual(doc.reference.update.call_args.args[0]["morningNewsReport"], report)
+
+    def test_holding_leads_even_when_another_stock_matches_more_topics(self):
+        data = dict(self.data, morningIncludeFX=True, morningTopics=["ai", "chips", "products"])
+        prefs = n.preferences(data)
+        pool = {"NVDA": [self.rows[1]], "TSLA": [dict(self.rows[2], importance=2)]}
+        report = n.build_report(prefs, pool, self.day)
+        self.assertTrue(n.notification(data, report)[1].startswith("NVDA"))
+
+    def test_no_duplicate_or_empty_alert(self):
+        data = dict(self.data, morningIncludeFX=True, morningNewsSymbols=["NVDA"])
+        prefs = n.preferences(data)
+        pool = {"NVDA": self.rows[:1], n.FX: self.rows[:1]}
+        report = n.build_report(prefs, pool, self.day)
+        self.assertEqual([r["status"] for r in report["items"]], ["story", "shared"])
+        self.assertEqual(n.notification(data, report)[1].count(self.rows[0]["headline"]), 1)
+        tomorrow = n.build_report(prefs, pool, "2026-12-21", report)
+        self.assertEqual([r["status"] for r in tomorrow["items"]], ["empty", "empty"])
+        doc, db, messaging = Mock(), Mock(), Mock()
+        doc.reference.get.return_value.to_dict.return_value = data
+        outage = n.build_report(prefs, {}, self.day)
+        self.assertFalse(n.deliver(doc, prefs, outage, db, messaging, 123))
+        doc.reference.update.assert_not_called()
+        self.assertFalse(n.deliver(doc, prefs, tomorrow, db, messaging, 123))
+        doc.reference.update.assert_called_once()
+        messaging.send.assert_not_called()
 
     def test_provider_boundaries(self):
         client = Mock()
